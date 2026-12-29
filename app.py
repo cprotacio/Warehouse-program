@@ -1,248 +1,200 @@
 import streamlit as st
-import pandas as pd
-import fitz  # PyMuPDF
-from io import BytesIO
-from datetime import datetime, date
-from streamlit_qrcode_scanner import qrcode_scanner
+import pymupdf as fitz
+from collections import Counter
+from receiving_tab import render_receiving_tab
+from delivery_tab import render_delivery_tab, add_order_record
+from part_lookup import save_to_cache
 
-st.set_page_config(page_title="Warehouse Scanning and Delivery", layout="centered")
-st.title("Warehouse Scanning and Delivery")
+st.set_page_config(page_title="Warehouse Scanner", layout="wide")
+st.title("Warehouse Parts Scanner")
 
-# Initialize state across all three tabs
-if "pdf_items" not in st.session_state:
-    st.session_state.pdf_items = []
-if "pdf_bytes" not in st.session_state:
-    st.session_state.pdf_bytes = None
-if "scan_alert" not in st.session_state:
-    st.session_state.scan_alert = None
-if "pending_qty_item" not in st.session_state:
-    st.session_state.pending_qty_item = None
-if "blind_items" not in st.session_state:
-    st.session_state.blind_items = []
-if "delivered_orders" not in st.session_state:
-    st.session_state.delivered_orders = []
-if "current_make" not in st.session_state:
-    st.session_state.current_make = ""
-if "pending_order_scan" not in st.session_state:
-    st.session_state.pending_order_scan = None
-if "last_binning_cam" not in st.session_state:
-    st.session_state.last_binning_cam = None
-if "last_order_cam" not in st.session_state:
-    st.session_state.last_order_cam = None
-if "scanned_part_prefill" not in st.session_state:
-    st.session_state.scanned_part_prefill = ""
+tab1, tab2, tab3 = st.tabs(["Binning Report Check-Off", "Received But No Binning", "Order Delivery Tracker (ROJ / ...J)"])
 
-
-def to_excel_bytes(df):
-    """Converts a DataFrame into downloadable .xlsx bytes."""
-    output = BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name="Delivered Orders")
-    return output.getvalue()
-
-
-def parse_binning_pdf(file_bytes):
-    """
-    Extracts Make, Product Number, Product Description, and Quantity using PyMuPDF.
-    """
-    items = []
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
-    for page_num, page in enumerate(doc):
-        tables = page.find_tables()
-        for table in tables:
-            for row in table.extract():
-                if not row or len(row) < 4:
-                    continue
-                clean_row = [cell.strip().replace("\n", " ") if cell else "" for cell in row]
-
-                # Skip header rows
-                if any(h in clean_row[0].lower() for h in ["make", "brand"]):
-                    continue
-
-                make, prod_num, desc, qty_str = clean_row[0], clean_row[1], clean_row[2], clean_row[3]
-                try:
-                    qty = int(float(qty_str))
-                except ValueError:
-                    continue
-
-                items.append({
-                    "id": len(items),
-                    "page": page_num,
-                    "make": make,
-                    "product_number": prod_num,
-                    "description": desc,
-                    "expected_qty": qty,
-                    "actual_qty": 0,
-                    "done": False,
-                })
-    return items
-
-
-def process_binning_scan(raw_code):
-    """Matches a scanned or typed product number against the loaded PDF items."""
-    code = raw_code.strip().lower()
-    if not code:
-        return
-
-    matched_item = next(
-        (i for i in st.session_state.pdf_items if i["product_number"].lower() == code),
-        None
-    )
-
-    if matched_item is None:
-        st.session_state.scan_alert = (
-            "error",
-            f"NOT FOUND: '{raw_code.strip()}' does not exist in this PDF!"
-        )
-        st.session_state.pending_qty_item = None
-    elif matched_item["done"]:
-        st.session_state.scan_alert = (
-            "warning",
-            f"DUPLICATE SCAN: {matched_item['make']} {matched_item['product_number']} was already scanned "
-            f"(Qty logged: {matched_item['actual_qty']}/{matched_item['expected_qty']})."
-        )
-        st.session_state.pending_qty_item = matched_item["id"]
-    else:
-        matched_item["done"] = True
-        if matched_item["expected_qty"] > 1:
-            matched_item["actual_qty"] = matched_item["expected_qty"]
-            st.session_state.pending_qty_item = matched_item["id"]
-            st.session_state.scan_alert = (
-                "info",
-                f"MULTI-QTY ITEM: {matched_item['make']} {matched_item['product_number']} expects "
-                f"{matched_item['expected_qty']}. Confirm actual figure below:"
-            )
-        else:
-            matched_item["actual_qty"] = 1
-            st.session_state.pending_qty_item = None
-            st.session_state.scan_alert = (
-                "success",
-                f"MATCHED: {matched_item['make']} {matched_item['product_number']} (Qty: 1)"
-            )
-
-
-def render_highlighted_pdf(file_bytes, items):
-    """
-    Highlights checked lines, adds a checkmark, stamps remaining counts per page,
-    and returns preview PNG bytes + downloadable annotated PDF bytes.
-    """
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
-
-    for item in items:
-        if item["done"] and item["product_number"]:
-            page = doc[item["page"]]
-            rects = page.search_for(item["product_number"])
-            for r in rects:
-                line_rect = fitz.Rect(20, r.y0 - 2, page.rect.width - 20, r.y1 + 2)
-                annot = page.add_highlight_annot(line_rect)
-                if item["actual_qty"] == item["expected_qty"]:
-                    annot.set_colors(stroke=(0.4, 0.9, 0.4))
-                else:
-                    annot.set_colors(stroke=(1.0, 0.75, 0.2))
-                annot.update()
-
-                check_point = fitz.Point(8, r.y1 - 1)
-                page.insert_text(
-                    check_point,
-                    "✓",
-                    fontsize=11,
-                    color=(0.0, 0.55, 0.0),
-                )
-
+def parse_report_lines(pdf_bytes):
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    lines = []
     for page_idx, page in enumerate(doc):
-        page_items = [i for i in items if i["page"] == page_idx]
-        if page_items:
-            rem_lines = sum(1 for i in page_items if not i["done"])
-            rem_units = sum(max(0, i["expected_qty"] - i["actual_qty"]) for i in page_items)
-            if rem_lines == 0 and rem_units == 0:
-                stamp_text = f"Page {page_idx + 1}: COMPLETE"
-                stamp_color = (0.0, 0.55, 0.0)
+        chk_headers = page.search_for("Chk")
+        chk_x = chk_headers[0].x0 if chk_headers else page.rect.width - 130
+
+        # Dynamically locate the "Qty / Rcv" column x-range from the header
+        rcv_headers = [r for r in page.search_for("Rcv") if r.x0 < 400]
+        qty_x_min = (rcv_headers[0].x0 - 25) if rcv_headers else 240
+        qty_x_max = (rcv_headers[0].x1 + 25) if rcv_headers else 360
+
+        rows = {}
+        for w in page.get_text("words"):
+            rows.setdefault(round(w[1], 1), []).append(w)
+
+        for y_key in sorted(rows.keys()):
+            rw = sorted(rows[y_key], key=lambda item: item[0])
+            ow = [w for w in rw if w[0] < 55]
+            pw = [w for w in rw if 55 <= w[0] <= 175]
+            if not ow or not pw:
+                continue
+            ot = " ".join(w[4] for w in ow).upper()
+            rp = " ".join(w[4] for w in pw).upper()
+            if set(ot) <= {"-"} or set(rp) <= {"-"} or any(k in ot for k in ("ORDER#", "CASE", "TOTAL")) or "PART#" in rp or ot.startswith("**"):
+                continue
+
+            # Extract exact Qty Rcv under the Qty Rcv header
+            qty = 1
+            for w in rw:
+                if qty_x_min <= w[0] <= qty_x_max and w[4].isdigit():
+                    qty = int(w[4])
+                    break
+
+            tok = rp.split()
+            if len(tok) >= 2 and len(tok[0]) in (2, 3) and tok[0].isalpha():
+                make_code, cpart, tw = tok[0], f"{tok[0]} {tok[1]}", pw[:2]
             else:
-                stamp_text = f"Page {page_idx + 1}: {rem_lines} line(s) / {rem_units} unit(s) remaining"
-                stamp_color = (0.8, 0.15, 0.15)
+                make_code, cpart, tw = "", tok[0], pw[:1]
 
-            stamp_rect = fitz.Rect(page.rect.width - 280, 10, page.rect.width - 15, 30)
-            page.insert_textbox(
-                stamp_rect,
-                stamp_text,
-                fontsize=9,
-                align=fitz.TEXT_ALIGN_RIGHT,
-                color=stamp_color,
-            )
+            # Auto-learn Part Description into local cache
+            desc_words = [w[4] for w in rw if 175 < w[0] < qty_x_min]
+            if desc_words:
+                save_to_cache(cpart.split()[-1], " ".join(desc_words))
 
-    page_images = []
-    for page in doc:
-        pix = page.get_pixmap(dpi=150)
-        page_images.append(pix.tobytes("png"))
+            lines.append({
+                "id": f"{page_idx}_{y_key}", "page": page_idx, "order": ot, "make": make_code,
+                "part": cpart, "qty_req": qty, "qty_done": 0, "chk_x": chk_x,
+                "rect": (min(w[0] for w in tw), min(w[1] for w in tw), max(w[2] for w in tw), max(w[3] for w in tw))
+            })
+    doc.close()
+    return lines
 
-    return page_images, doc.tobytes()
+def render_marked_pdf(base_pdf_bytes, lines):
+    doc = fitz.open(stream=base_pdf_bytes, filetype="pdf")
+    for l in lines:
+        if l["qty_done"] == 0:
+            continue
+        page, rect = doc[l["page"]], fitz.Rect(l["rect"])
+        hl = page.add_highlight_annot(rect)
+        done = l["qty_done"] >= l["qty_req"]
+        hl.set_colors(stroke=(0.6, 1.0, 0.6) if done else (1.0, 0.95, 0.4))
+        hl.update()
+        label = "OK" if done else f"{l['qty_done']}/{l['qty_req']}"
+        page.insert_text(fitz.Point(l["chk_x"] + 3, rect.y1 - 1), label, fontsize=10 if done else 9, fontname="helv", color=(0, 0.55, 0) if done else (0.8, 0.45, 0))
+    out = doc.tobytes()
+    doc.close()
+    return out
 
+def route_checked_item(line, manual_roj_order=""):
+    chosen_ord = manual_roj_order.strip().upper() or line["order"]
+    if chosen_ord.startswith("ROJ") or chosen_ord.endswith("J"):
+        add_order_record(chosen_ord, line["make"], line["part"], line["qty_done"], "PENDING DELIVERY", "From Binning")
+        return f" -> Sent to Delivery ({chosen_ord})"
+    return ""
 
-tab_binning, tab_blind, tab_orders = st.tabs(["Binning", "Blind Receiving", "Delivered Orders"])
+for k, v in [("base_pdf", None), ("file_name", None), ("lines", []), ("last_alert", None), ("scan_history", []), ("pending_id", None), ("pending_ord", "")]:
+    if k not in st.session_state:
+        st.session_state[k] = v
 
-# --- TAB 1: BINNING (PDF SCAN, HIGHLIGHT & VERIFY) ---
-with tab_binning:
-    st.subheader("Binning Checklist")
-    uploaded_file = st.file_uploader("Upload Binning PDF", type=["pdf"])
+with tab1:
+    up = st.file_uploader("Upload Binning Report PDF", type=["pdf"])
+    if up is not None and up.name != st.session_state.file_name:
+        st.session_state.base_pdf = up.read()
+        st.session_state.file_name = up.name
+        st.session_state.lines = parse_report_lines(st.session_state.base_pdf)
+        st.session_state.last_alert = None
+        st.session_state.scan_history = []
+        st.session_state.pending_id = None
+        st.session_state.pending_ord = ""
 
-    if uploaded_file is not None:
-        if st.session_state.get("current_file") != uploaded_file.name:
-            st.session_state.current_file = uploaded_file.name
-            st.session_state.pdf_bytes = uploaded_file.getvalue()
-            st.session_state.pdf_items = parse_binning_pdf(st.session_state.pdf_bytes)
-            st.session_state.scan_alert = None
-            st.session_state.pending_qty_item = None
-            st.session_state.last_binning_cam = None
+    if st.session_state.base_pdf:
+        lines = st.session_state.lines
+        tot_l = len(lines)
+        done_l = sum(1 for l in lines if l["qty_done"] >= l["qty_req"])
+        tot_units = sum(l["qty_req"] for l in lines)
+        done_units = sum(l["qty_done"] for l in lines)
 
-    if st.session_state.pdf_items:
-        use_bin_cam = st.toggle("Use Phone Camera Scanner", key="toggle_bin_cam")
-        if use_bin_cam:
-            cam_code = qrcode_scanner(key="binning_camera_scanner")
-            if cam_code and cam_code != st.session_state.last_binning_cam:
-                st.session_state.last_binning_cam = cam_code
-                process_binning_scan(cam_code)
-                st.rerun()
+        if tot_l > 0 and done_l == tot_l:
+            st.success(f"ALL {tot_l} LINES ({tot_units} UNITS) CHECKED OFF! No more items required.")
+        else:
+            st.info(f"Progress: {done_l}/{tot_l} lines ({done_units}/{tot_units} units) complete — {tot_units - done_units} units remaining")
 
-        with st.form("scanner_form", clear_on_submit=True):
-            scanned_code = st.text_input(
-                "Scan or Type Product Number",
-                placeholder="Scan barcode here..."
-            )
-            scan_submitted = st.form_submit_button("Scan Item", use_container_width=True)
-
-            if scan_submitted and scanned_code.strip():
-                st.session_state.last_binning_cam = None
-                process_binning_scan(scanned_code)
-
-        if st.session_state.scan_alert:
-            level, msg = st.session_state.scan_alert
-            getattr(st, level)(msg)
-
-        if st.session_state.pending_qty_item is not None:
-            target = st.session_state.pdf_items[st.session_state.pending_qty_item]
-            with st.container(border=True):
-                st.write(
-                    f"**Confirm Quantity for {target['make']} — {target['product_number']}** "
-                    f"(PDF Expected: `{target['expected_qty']}`)"
-                )
-                new_qty = st.number_input(
-                    "Enter actual figure received/binned:",
-                    min_value=0,
-                    value=target["actual_qty"],
-                    step=1,
-                    key=f"prompt_qty_{target['id']}"
-                )
-                if st.button("Confirm Figure", use_container_width=True):
-                    target["actual_qty"] = new_qty
-                    st.session_state.pending_qty_item = None
-                    st.session_state.scan_alert = (
-                        "success",
-                        f"Saved {target['product_number']} with Qty: {new_qty} (Expected: {target['expected_qty']})"
-                    )
+        c1, c2 = st.columns([1.1, 1.9])
+        with c1:
+            pend = next((l for l in lines if l["id"] == st.session_state.pending_id), None)
+            if pend:
+                rem = pend["qty_req"] - pend["qty_done"]
+                st.warning(f"**{pend['part']}** requires **{pend['qty_req']}** units (Remaining: **{rem}**)")
+                with st.form("qty_form"):
+                    eq = st.number_input("Confirm quantity counted:", min_value=1, max_value=rem, value=rem, step=1)
+                    ord_override = st.text_input("ROJ / ...J Order# (Optional)", value=st.session_state.pending_ord)
+                    b1, b2 = st.columns(2)
+                    ok_q = b1.form_submit_button("Confirm Qty")
+                    no_q = b2.form_submit_button("Cancel")
+                if ok_q:
+                    pend["qty_done"] += int(eq)
+                    st.session_state.pending_id = None
+                    st.session_state.pending_ord = ""
+                    full = pend["qty_done"] >= pend["qty_req"]
+                    dest_msg = route_checked_item(pend, ord_override) if full else ""
+                    st.session_state.scan_history.insert(0, f"{'OK' if full else 'PARTIAL'}: {pend['part']} ({pend['qty_done']}/{pend['qty_req']}){dest_msg}")
+                    st.session_state.last_alert = ("success" if full else "warning", f"{'Checked off' if full else 'Partial'}: {pend['part']} ({pend['qty_done']}/{pend['qty_req']}){dest_msg}")
+                    st.rerun()
+                if no_q:
+                    st.session_state.pending_id = None
+                    st.session_state.pending_ord = ""
+                    st.rerun()
+            else:
+                with st.form("scan_form", clear_on_submit=True):
+                    p_in = st.text_input("Scan Barcode or Type Part#")
+                    roj_in = st.text_input("Include in ROJ / ...J Order# (Optional — auto-adds to Delivery)")
+                    sub = st.form_submit_button("Check Off")
+                if sub and p_in.strip():
+                    q = p_in.strip().upper()
+                    matches = [l for l in lines if q in l["part"]]
+                    if not matches:
+                        st.session_state.last_alert = ("error", f"DOES NOT EXIST: '{p_in.strip()}'")
+                    else:
+                        nxt = next((l for l in matches if l["qty_done"] < l["qty_req"]), None)
+                        if not nxt:
+                            st.session_state.scan_history.insert(0, f"DOUBLE-UP: {matches[0]['part']}")
+                            st.session_state.last_alert = ("warning", f"DOUBLE-UP: '{matches[0]['part']}' already complete!")
+                        elif nxt["qty_req"] > 1:
+                            st.session_state.pending_id = nxt["id"]
+                            st.session_state.pending_ord = roj_in.strip().upper()
+                            st.session_state.last_alert = None
+                        else:
+                            nxt["qty_done"] = 1
+                            dest_msg = route_checked_item(nxt, roj_in)
+                            st.session_state.scan_history.insert(0, f"OK: {nxt['part']}{dest_msg}")
+                            st.session_state.last_alert = ("success", f"Checked off: {nxt['part']}{dest_msg}")
                     st.rerun()
 
-        total_lines = len(st.session_state.pdf_items)
-        done_lines = sum(1 for item in st.session_state.pdf_items if item["done"])
-        remaining_lines = total_lines - done_lines
+            if st.session_state.last_alert:
+                getattr(st, st.session_state.last_alert[0])(st.session_state.last_alert[1])
 
-        total_units = sum(item["expected_qty"] for item in st.session_state.pdf_items)
+            mpdf = render_marked_pdf(st.session_state.base_pdf, lines)
+            st.download_button("Download Completed PDF", data=mpdf, file_name=f"Checked_{st.session_state.file_name}", mime="application/pdf")
+
+            # Sum remaining unit quantities per part (not just line count)
+            rem_units = Counter()
+            for l in lines:
+                if l["qty_done"] < l["qty_req"]:
+                    rem_units[l["part"]] += (l["qty_req"] - l["qty_done"])
+
+            if rem_units:
+                st.subheader("Remaining")
+                for p, qty_left in rem_units.items():
+                    st.write(f"⬜ **{p}** — Qty: **{qty_left}**")
+
+            if st.session_state.scan_history:
+                with st.expander("Scan Log", expanded=True):
+                    for e in st.session_state.scan_history:
+                        st.write(e)
+
+        with c2:
+            with st.container(height=780):
+                doc = fitz.open(stream=mpdf, filetype="pdf")
+                for i, page in enumerate(doc):
+                    st.image(page.get_pixmap(dpi=150).tobytes("png"), caption=f"Page {i + 1}", use_container_width=True)
+                doc.close()
+
+with tab2:
+    render_receiving_tab()
+
+with tab3:
+    render_delivery_tab()
