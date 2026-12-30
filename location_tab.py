@@ -97,7 +97,7 @@ def queue_stock_for_location(make_code, part_num, qty, order_ref=""):
 
 def render_location_tab():
     if "loc_completed" not in st.session_state:
-        st.session_state.loc_completed = []
+        st.session_state.loc_completed = list()
     if "cam_reset_idx" not in st.session_state:
         st.session_state.cam_reset_idx = 0
 
@@ -247,3 +247,5 @@ def render_location_tab():
             use_container_width=True,
         )
         if b2.button("Clear Allocated List", use_container_width=True):
+            st.session_state.loc_completed = list()
+            st.rerun()
