@@ -1,14 +1,22 @@
 import streamlit as st
 import pymupdf as fitz
+import re
+from datetime import datetime
 from collections import Counter
 from receiving_tab import render_receiving_tab
 from delivery_tab import render_delivery_tab, add_order_record
+from location_tab import render_location_tab, queue_stock_for_location
 from part_lookup import save_to_cache
 
 st.set_page_config(page_title="Warehouse Scanner", layout="wide")
 st.title("Warehouse Parts Scanner")
 
-tab1, tab2, tab3 = st.tabs(["Binning Report Check-Off", "Received But No Binning", "Order Delivery Tracker (ROJ / ...J)"])
+tab1, tab2, tab3, tab4 = st.tabs([
+    "Binning Report Check-Off",
+    "Received But No Binning",
+    "Order Delivery Tracker (ROJ / ...J)",
+    "Location Allocation (Mobile)"
+])
 
 def parse_report_lines(pdf_bytes):
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
@@ -17,7 +25,6 @@ def parse_report_lines(pdf_bytes):
         chk_headers = page.search_for("Chk")
         chk_x = chk_headers[0].x0 if chk_headers else page.rect.width - 130
 
-        # Dynamically locate the "Qty / Rcv" column x-range from the header
         rcv_headers = [r for r in page.search_for("Rcv") if r.x0 < 400]
         qty_x_min = (rcv_headers[0].x0 - 25) if rcv_headers else 240
         qty_x_max = (rcv_headers[0].x1 + 25) if rcv_headers else 360
@@ -37,12 +44,23 @@ def parse_report_lines(pdf_bytes):
             if set(ot) <= {"-"} or set(rp) <= {"-"} or any(k in ot for k in ("ORDER#", "CASE", "TOTAL")) or "PART#" in rp or ot.startswith("**"):
                 continue
 
-            # Extract exact Qty Rcv under the Qty Rcv header
             qty = 1
             for w in rw:
                 if qty_x_min <= w[0] <= qty_x_max and w[4].isdigit():
                     qty = int(w[4])
                     break
+
+            qty_done = 0
+            for w in rw:
+                if w[0] >= chk_x - 10:
+                    txt = w[4].strip().upper()
+                    if txt == "OK":
+                        qty_done = qty
+                        break
+                    m = re.match(r"^(\d+)/(\d+)$", txt)
+                    if m:
+                        qty_done = min(int(m.group(1)), qty)
+                        break
 
             tok = rp.split()
             if len(tok) >= 2 and len(tok[0]) in (2, 3) and tok[0].isalpha():
@@ -50,14 +68,20 @@ def parse_report_lines(pdf_bytes):
             else:
                 make_code, cpart, tw = "", tok[0], pw[:1]
 
-            # Auto-learn Part Description into local cache
             desc_words = [w[4] for w in rw if 175 < w[0] < qty_x_min]
             if desc_words:
                 save_to_cache(cpart.split()[-1], " ".join(desc_words))
 
             lines.append({
-                "id": f"{page_idx}_{y_key}", "page": page_idx, "order": ot, "make": make_code,
-                "part": cpart, "qty_req": qty, "qty_done": 0, "chk_x": chk_x,
+                "id": f"{page_idx}_{y_key}",
+                "page": page_idx,
+                "order": ot,
+                "make": make_code,
+                "part": cpart,
+                "qty_req": qty,
+                "qty_done": qty_done,
+                "already_routed": qty_done >= qty,
+                "chk_x": chk_x,
                 "rect": (min(w[0] for w in tw), min(w[1] for w in tw), max(w[2] for w in tw), max(w[3] for w in tw))
             })
     doc.close()
@@ -66,27 +90,57 @@ def parse_report_lines(pdf_bytes):
 def render_marked_pdf(base_pdf_bytes, lines):
     doc = fitz.open(stream=base_pdf_bytes, filetype="pdf")
     for l in lines:
+        page, rect = doc[l["page"]], fitz.Rect(l["rect"])
+
+        for annot in list(page.annots() or []):
+            if annot.type[0] == 8 and annot.rect.intersects(rect):
+                page.delete_annot(annot)
+
         if l["qty_done"] == 0:
             continue
-        page, rect = doc[l["page"]], fitz.Rect(l["rect"])
-        hl = page.add_highlight_annot(rect)
+
+        chk_erase_rect = fitz.Rect(l["chk_x"], rect.y0 - 2, l["chk_x"] + 45, rect.y1 + 2)
+        page.draw_rect(chk_erase_rect, color=(1, 1, 1), fill=(1, 1, 1), overlay=True)
+
         done = l["qty_done"] >= l["qty_req"]
-        hl.set_colors(stroke=(0.6, 1.0, 0.6) if done else (1.0, 0.95, 0.4))
-        hl.update()
+        fill_col = (0.4, 0.95, 0.4) if done else (1.0, 0.92, 0.2)
+
+        hl_rect = fitz.Rect(rect.x0 - 2, rect.y0 - 1, rect.x1 + 2, rect.y1 + 1)
+        page.draw_rect(hl_rect, color=None, fill=fill_col, fill_opacity=0.38, overlay=True)
+
         label = "OK" if done else f"{l['qty_done']}/{l['qty_req']}"
-        page.insert_text(fitz.Point(l["chk_x"] + 3, rect.y1 - 1), label, fontsize=10 if done else 9, fontname="helv", color=(0, 0.55, 0) if done else (0.8, 0.45, 0))
+        page.insert_text(
+            fitz.Point(l["chk_x"] + 3, rect.y1 - 1),
+            label,
+            fontsize=10 if done else 9,
+            fontname="helv",
+            color=(0, 0.55, 0) if done else (0.8, 0.45, 0),
+            overlay=True
+        )
     out = doc.tobytes()
     doc.close()
     return out
 
 def route_checked_item(line, manual_roj_order=""):
+    if line.get("already_routed"):
+        return ""
     chosen_ord = manual_roj_order.strip().upper() or line["order"]
+    line["already_routed"] = True
     if chosen_ord.startswith("ROJ") or chosen_ord.endswith("J"):
         add_order_record(chosen_ord, line["make"], line["part"], line["qty_done"], "PENDING DELIVERY", "From Binning")
         return f" -> Sent to Delivery ({chosen_ord})"
-    return ""
+    queue_stock_for_location(line["make"], line["part"], line["qty_done"], chosen_ord)
+    return " -> Sent to Location Queue (Mobile)"
 
-for k, v in [("base_pdf", None), ("file_name", None), ("lines", []), ("last_alert", None), ("scan_history", []), ("pending_id", None), ("pending_ord", "")]:
+for k, v in [
+    ("base_pdf", None),
+    ("file_name", None),
+    ("lines", []),
+    ("last_alert", None),
+    ("scan_history", []),
+    ("pending_id", None),
+    ("pending_ord", "")
+]:
     if k not in st.session_state:
         st.session_state[k] = v
 
@@ -96,7 +150,8 @@ with tab1:
         st.session_state.base_pdf = up.read()
         st.session_state.file_name = up.name
         st.session_state.lines = parse_report_lines(st.session_state.base_pdf)
-        st.session_state.last_alert = None
+        resumed = sum(1 for l in st.session_state.lines if l["qty_done"] > 0)
+        st.session_state.last_alert = ("info", f"Resumed saved progress: {resumed} line(s) already had scans.") if resumed else None
         st.session_state.scan_history = []
         st.session_state.pending_id = None
         st.session_state.pending_ord = ""
@@ -168,9 +223,13 @@ with tab1:
                 getattr(st, st.session_state.last_alert[0])(st.session_state.last_alert[1])
 
             mpdf = render_marked_pdf(st.session_state.base_pdf, lines)
-            st.download_button("Download Completed PDF", data=mpdf, file_name=f"Checked_{st.session_state.file_name}", mime="application/pdf")
+            today_str = datetime.now().strftime("%d-%m-%Y")
+            base_stem = re.sub(r"_\d{2}-\d{2}-\d{4}$", "", re.sub(r"\.pdf$", "", st.session_state.file_name, flags=re.I))
+            if not base_stem.startswith("Checked_"):
+                base_stem = f"Checked_{base_stem}"
+            out_name = f"{base_stem}_{today_str}.pdf"
+            st.download_button("Download Completed PDF", data=mpdf, file_name=out_name, mime="application/pdf")
 
-            # Sum remaining unit quantities per part (not just line count)
             rem_units = Counter()
             for l in lines:
                 if l["qty_done"] < l["qty_req"]:
@@ -198,3 +257,6 @@ with tab2:
 
 with tab3:
     render_delivery_tab()
+
+with tab4:
+    render_location_tab()

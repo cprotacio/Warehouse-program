@@ -150,7 +150,12 @@ def render_receiving_tab():
                 st.success("Changes saved!")
                 st.rerun()
 
-            sref = "_".join(filter(None, ["".join(c for c in make_in.upper() if c.isalnum()), "".join(c for c in ship_in.upper() if c.isalnum() or c in ("-", "_"))])) or datetime.now().strftime("%Y%m%d_%H%M")
+            today_str = datetime.now().strftime("%d-%m-%Y")
+            sref = "_".join(filter(None, [
+                "".join(c for c in make_in.upper() if c.isalnum()),
+                "".join(c for c in ship_in.upper() if c.isalnum() or c in ("-", "_")),
+                today_str,
+            ]))
             d1.download_button("Download PDF", data=build_receiving_pdf(make_in.strip().upper(), ref_in, live_records), file_name=f"Received_No_Binning_{sref}.pdf", mime="application/pdf")
             d2.download_button("Download Excel (CSV)", data=edf.to_csv(index=False).encode("utf-8"), file_name=f"Received_No_Binning_{sref}.csv", mime="text/csv")
         else:
