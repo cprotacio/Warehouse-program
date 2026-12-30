@@ -116,13 +116,17 @@ def render_location_tab():
         selected_label = st.selectbox("Select part in hand:", list(options.keys()))
         sel_item = options[selected_label]
 
-        cam_bin = st.camera_input("Snap Shelf / Bin Label (Reads Barcode or Printed Text)", key="cam_queue_bin")
-        detected_bin, detect_src = _read_camera_label(cam_bin, mode="bin")
-        if cam_bin:
-            if detected_bin:
-                st.success(f"Detected via {detect_src}: **{detected_bin}**")
-            else:
-                st.warning("Could not read text from photo — type the bin code below.")
+        use_cam_bin = st.toggle("Enable Camera to Scan Bin Label", value=False, key="tog_queue_cam")
+        cam_bin = None
+        detected_bin = ""
+        if use_cam_bin:
+            cam_bin = st.camera_input("Snap Shelf / Bin Label (Reads Barcode or Printed Text)", key="cam_queue_bin")
+            detected_bin, detect_src = _read_camera_label(cam_bin, mode="bin")
+            if cam_bin:
+                if detected_bin:
+                    st.success(f"Detected via {detect_src}: **{detected_bin}**")
+                else:
+                    st.warning("Could not read text from photo — type the bin code below.")
 
         default_bin = detected_bin or sel_item.get("Suggested_Loc", "")
 
@@ -147,7 +151,6 @@ def render_location_tab():
                 state["queue"] = [q for q in queue if q["id"] != sel_item["id"]]
                 synced = save_sync_state(state)
 
-                photo_path = ""
                 if cam_bin is not None:
                     safe_bin = re.sub(r"[^A-Z0-9\-]", "_", clean_loc)
                     photo_path = os.path.join(PHOTO_DIR, f"{cp}_{safe_bin}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg")
@@ -174,13 +177,16 @@ def render_location_tab():
 
     # 2. Manual / Camera Scan for any extra part
     with st.expander("Scan / Enter Another Part Manually", expanded=not bool(queue)):
-        cam_part = st.camera_input("Snap Part Label (Barcode or OCR)", key="cam_manual_part")
-        detected_part, part_src = _read_camera_label(cam_part, mode="part")
-        if cam_part and detected_part:
-            st.caption(f"Detected Part# via {part_src}: **{detected_part}**")
+        use_cam_part = st.toggle("Enable Camera to Scan Part Label", value=False, key="tog_manual_cam")
+        detected_part = ""
+        if use_cam_part:
+            cam_part = st.camera_input("Snap Part Label (Barcode or OCR)", key="cam_manual_part")
+            detected_part, part_src = _read_camera_label(cam_part, mode="part")
+            if cam_part and detected_part:
+                st.caption(f"Detected Part# via {part_src}: **{detected_part}**")
 
         with st.form("manual_loc_form", clear_on_submit=True):
-            part_in = st.text_input("Part# (Auto-filled from camera)", value=detected_part, placeholder="e.g. 15400-RTA-003")
+            part_in = st.text_input("Part# (Auto-filled if scanned)", value=detected_part, placeholder="e.g. 15400-RTA-003")
             bin_in = st.text_input("Bin / Shelf Location", placeholder="Leave blank if already saved")
             c_q, c_m = st.columns(2)
             qty_in = c_q.number_input("Qty", min_value=1, value=1, step=1)
