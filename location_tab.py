@@ -39,11 +39,13 @@ def _read_camera_label(uploaded_img, mode="bin"):
     img = ImageOps.exif_transpose(Image.open(uploaded_img)).convert("RGB")
     img_np = np.array(img)
 
+    # 1A. Fast barcode check via pyzbar (if installed)
     if _pyzbar_decode is not None:
         barcodes = _pyzbar_decode(img)
         if barcodes:
             return barcodes[0].data.decode("utf-8").strip().upper(), "Barcode"
 
+    # 1B. Built-in OpenCV barcode check
     if cv2 is not None and hasattr(cv2, "barcode_BarcodeDetector"):
         try:
             detector = cv2.barcode_BarcodeDetector()
@@ -55,6 +57,7 @@ def _read_camera_label(uploaded_img, mode="bin"):
         except Exception:
             pass
 
+    # 2. EasyOCR fallback for plain-text shelf/part labels
     reader = _get_ocr_reader()
     if reader is None:
         return "", ""
@@ -93,6 +96,8 @@ def queue_stock_for_location(make_code, part_num, qty, order_ref=""):
 def render_location_tab():
     if "loc_completed" not in st.session_state:
         st.session_state.loc_completed = []
+    if "cam_reset_idx" not in st.session_state:
+        st.session_state.cam_reset_idx = 0
 
     os.makedirs(PHOTO_DIR, exist_ok=True)
     h1, h2 = st.columns([3, 1])
@@ -107,7 +112,7 @@ def render_location_tab():
     if online:
         st.caption("Cloud Sync: Connected to Secret Gist")
     else:
-        st.caption("Cloud Sync: Offline / Local Mode (check `.streamlit/secrets.toml` to enable sync)")
+        st.caption("Cloud Sync: Offline / Local Mode (check Secrets to enable sync)")
 
     # 1. Queue sent automatically from Tab 1 (non-order stock)
     if queue:
@@ -116,17 +121,18 @@ def render_location_tab():
         selected_label = st.selectbox("Select part in hand:", list(options.keys()))
         sel_item = options[selected_label]
 
-        use_cam_bin = st.toggle("Enable Camera to Scan Bin Label", value=False, key="tog_queue_cam")
-        cam_bin = None
+        cam_bin = st.file_uploader(
+            "Take Photo of Shelf / Bin Label (Reads Barcode or Text)",
+            type=["jpg", "jpeg", "png", "webp"],
+            key=f"photo_queue_bin_{st.session_state.cam_reset_idx}"
+        )
         detected_bin = ""
-        if use_cam_bin:
-            cam_bin = st.camera_input("Snap Shelf / Bin Label (Reads Barcode or Printed Text)", key="cam_queue_bin")
+        if cam_bin is not None:
             detected_bin, detect_src = _read_camera_label(cam_bin, mode="bin")
-            if cam_bin:
-                if detected_bin:
-                    st.success(f"Detected via {detect_src}: **{detected_bin}**")
-                else:
-                    st.warning("Could not read text from photo — type the bin code below.")
+            if detected_bin:
+                st.success(f"Detected via {detect_src}: **{detected_bin}**")
+            else:
+                st.warning("Could not read text from photo — type the bin code below.")
 
         default_bin = detected_bin or sel_item.get("Suggested_Loc", "")
 
@@ -167,22 +173,27 @@ def render_location_tab():
                     "Location": clean_loc,
                     "Synced": "Yes" if synced else "Local",
                 })
+                st.session_state.cam_reset_idx += 1
                 st.success(f"Located **{cp}** (x{int(qty_val)}) -> **{clean_loc}**")
                 st.rerun()
 
         if skip_btn:
             state["queue"] = [q for q in queue if q["id"] != sel_item["id"]]
             save_sync_state(state)
+            st.session_state.cam_reset_idx += 1
             st.rerun()
 
-    # 2. Manual / Camera Scan for any extra part
+    # 2. Manual / Native Camera Scan for any extra part
     with st.expander("Scan / Enter Another Part Manually", expanded=not bool(queue)):
-        use_cam_part = st.toggle("Enable Camera to Scan Part Label", value=False, key="tog_manual_cam")
+        cam_part = st.file_uploader(
+            "Take Photo of Part Label (Reads Barcode or Text)",
+            type=["jpg", "jpeg", "png", "webp"],
+            key=f"photo_manual_part_{st.session_state.cam_reset_idx}"
+        )
         detected_part = ""
-        if use_cam_part:
-            cam_part = st.camera_input("Snap Part Label (Barcode or OCR)", key="cam_manual_part")
+        if cam_part is not None:
             detected_part, part_src = _read_camera_label(cam_part, mode="part")
-            if cam_part and detected_part:
+            if detected_part:
                 st.caption(f"Detected Part# via {part_src}: **{detected_part}**")
 
         with st.form("manual_loc_form", clear_on_submit=True):
@@ -213,7 +224,9 @@ def render_location_tab():
                     "Location": chosen_bin,
                     "Synced": "Yes" if synced else "Local",
                 })
+                st.session_state.cam_reset_idx += 1
                 st.success(f"Located **{cp}** (x{int(qty_in)}) -> **{chosen_bin}**")
+                st.rerun()
 
     # 3. Completed put-away summary & download
     if st.session_state.loc_completed:
