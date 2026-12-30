@@ -4,6 +4,7 @@ import pandas as pd
 import urllib.parse
 from datetime import datetime
 from delivery_tab import add_order_record
+from location_tab import queue_stock_for_location
 from part_lookup import lookup_part_info, save_to_cache
 
 def build_receiving_pdf(make_name, ref_num, items):
@@ -72,6 +73,7 @@ def render_receiving_tab():
                 rq = st.number_input("Enter Quantity:", min_value=1, value=1, step=1)
                 rd = st.text_input("Part Description:", value="" if p_data["desc"] == "UNKNOWN PART" else p_data["desc"], placeholder="e.g. OIL FILTER, BRAKE PAD")
                 ro = st.text_input("Include in ROJ / ...J Order# (Optional)")
+                auto_loc = st.checkbox("Send to Phone Location Queue if not an order", value=True)
                 b1, b2 = st.columns(2)
                 ok_add = b1.form_submit_button("Confirm & Add")
                 cancel_add = b2.form_submit_button("Cancel")
@@ -89,9 +91,13 @@ def render_receiving_tab():
 
                 is_delivery = co_clean.startswith("ROJ") or co_clean.endswith("J")
                 status_label = "DELIVERY" if is_delivery else "RECEIVED"
+                queued_flag = False
 
                 if is_delivery:
                     add_order_record(co_clean, det_make, cp, int(rq), "PENDING DELIVERY", f"{final_desc} | Ship: {csh_clean}" if csh_clean else final_desc)
+                elif auto_loc:
+                    queue_stock_for_location(det_make, cp, int(rq), csh_clean or co_clean)
+                    queued_flag = True
 
                 ex = next(
                     (i for i in st.session_state.rcv_items if i["Part#"] == cp and i.get("Shipment#", "") == csh_clean and i.get("Order#", "") == co_clean),
@@ -100,11 +106,13 @@ def render_receiving_tab():
                 if ex:
                     ex["Qty"] = int(ex["Qty"]) + int(rq)
                     ex["Time"] = nt
+                    if queued_flag:
+                        ex["Loc_Queued"] = True
                 else:
                     st.session_state.rcv_items.append({
                         "Make": det_make, "Shipment#": csh_clean, "Order#": co_clean,
                         "Part#": cp, "Description": final_desc, "Qty": int(rq),
-                        "Status": status_label, "Time": nt,
+                        "Status": status_label, "Time": nt, "Loc_Queued": queued_flag,
                     })
                 st.session_state.pending_rcv = None
                 st.rerun()
@@ -126,13 +134,18 @@ def render_receiving_tab():
     with ct:
         if st.session_state.rcv_items:
             df = pd.DataFrame(st.session_state.rcv_items)
+            if "Loc_Queued" not in df.columns:
+                df["Loc_Queued"] = False
             df["Qty"] = pd.to_numeric(df["Qty"], errors="coerce").fillna(1).astype(int)
 
             edf = st.data_editor(
                 df,
                 num_rows="dynamic",
                 use_container_width=True,
-                column_config={"Qty": st.column_config.NumberColumn("Qty", min_value=1, step=1, required=True)},
+                column_config={
+                    "Qty": st.column_config.NumberColumn("Qty", min_value=1, step=1, required=True),
+                    "Loc_Queued": st.column_config.CheckboxColumn("Sent to Phone?", default=False),
+                },
                 key="rcv_ed",
             )
             edf["Qty"] = pd.to_numeric(edf["Qty"], errors="coerce").fillna(1).astype(int)
@@ -141,13 +154,33 @@ def render_receiving_tab():
             del_cnt = len(edf[edf["Status"].astype(str) == "DELIVERY"])
             st.info(f"**{len(edf)} lines** ({int(edf['Qty'].sum())} total units) — **{del_cnt} Sent to Delivery** | **{len(edf) - del_cnt} Received**")
 
-            b_save, d1, d2 = st.columns(3)
+            b_save, b_loc, d1, d2 = st.columns(4)
             if b_save.button("Save Edits"):
                 for rec in live_records:
                     if rec.get("Part#") and rec.get("Description") and rec["Description"] != "UNKNOWN PART":
                         save_to_cache(rec["Part#"], rec["Description"])
                 st.session_state.rcv_items = live_records
                 st.success("Changes saved!")
+                st.rerun()
+
+            if b_loc.button("Send Stock to Phone"):
+                sent_now = 0
+                for rec in live_records:
+                    is_del = str(rec.get("Status", "")).upper().startswith("DELIVERY")
+                    if not is_del and not rec.get("Loc_Queued"):
+                        queue_stock_for_location(
+                            rec.get("Make", ""),
+                            rec["Part#"],
+                            int(rec.get("Qty", 1)),
+                            rec.get("Shipment#") or rec.get("Order#", "")
+                        )
+                        rec["Loc_Queued"] = True
+                        sent_now += 1
+                st.session_state.rcv_items = live_records
+                if sent_now:
+                    st.success(f"Sent {sent_now} item(s) to Phone Location Queue!")
+                else:
+                    st.info("All non-order rows were already sent to the phone queue.")
                 st.rerun()
 
             today_str = datetime.now().strftime("%d-%m-%Y")
