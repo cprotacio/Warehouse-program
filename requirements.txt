@@ -1,5 +1,7 @@
 streamlit
+pymupdf
 pandas
-PyMuPDF
-openpyxl
-streamlit-qrcode-scanner
+numpy
+pillow
+easyocr
+opencv-python-headless
