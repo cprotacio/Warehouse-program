@@ -23,23 +23,50 @@ def queue_stock_for_location(make_code, part_num, qty, order_ref=""):
 
 
 def render_location_tab():
-    if "loc_completed" not in st.session_state:
-        st.session_state.loc_completed = []
-    if "cam_reset_idx" not in st.session_state:
-        st.session_state.cam_reset_idx = 0
-    if "queue_loc_val" not in st.session_state:
-        st.session_state.queue_loc_val = ""
-    if "last_selected_queue_id" not in st.session_state:
-        st.session_state.last_selected_queue_id = None
-    if "manual_part_val" not in st.session_state:
-        st.session_state.manual_part_val = ""
-    if "manual_bin_val" not in st.session_state:
-        st.session_state.manual_bin_val = ""
-    if "queue_cam_active" not in st.session_state:
-        st.session_state.queue_cam_active = False
-    if "manual_cam_active" not in st.session_state:
-        st.session_state.manual_cam_active = False
+    # --- 1. SAFE STATE INITIALIZATION & PENDING RESETS (MUST BE BEFORE ANY WIDGETS) ---
+    defaults = {
+        "loc_completed": [],
+        "cam_reset_idx": 0,
+        "queue_loc_val": "",
+        "last_selected_queue_id": None,
+        "manual_part_val": "",
+        "manual_bin_val": "",
+        "queue_cam_active": False,
+        "manual_cam_active": False,
+        "reset_queue_state": False,
+        "reset_manual_state": False,
+        "close_queue_cam": False,
+        "close_manual_cam": False,
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
 
+    # Handle pending camera closures after a successful scan
+    if st.session_state.close_queue_cam:
+        st.session_state.queue_cam_active = False
+        st.session_state.close_queue_cam = False
+
+    if st.session_state.close_manual_cam:
+        st.session_state.manual_cam_active = False
+        st.session_state.close_manual_cam = False
+
+    # Handle pending full resets after form submissions
+    if st.session_state.reset_queue_state:
+        st.session_state.queue_loc_val = ""
+        st.session_state.last_selected_queue_id = None
+        st.session_state.queue_cam_active = False
+        st.session_state.cam_reset_idx += 1
+        st.session_state.reset_queue_state = False
+
+    if st.session_state.reset_manual_state:
+        st.session_state.manual_part_val = ""
+        st.session_state.manual_bin_val = ""
+        st.session_state.manual_cam_active = False
+        st.session_state.cam_reset_idx += 1
+        st.session_state.reset_manual_state = False
+
+    # --- 2. UI RENDERING ---
     h1, h2 = st.columns([3, 1])
     h1.subheader("Mobile Location Allocation (Cloud Sync)")
     if h2.button("Refresh Queue", use_container_width=True):
@@ -74,7 +101,7 @@ def render_location_tab():
                     clean_bin_scan = scanned_bin.strip().upper()
                     if clean_bin_scan and clean_bin_scan != st.session_state.queue_loc_val:
                         st.session_state.queue_loc_val = clean_bin_scan
-                        st.session_state.queue_cam_active = False
+                        st.session_state.close_queue_cam = True
                         st.toast(f"Scanned Bin: {clean_bin_scan}")
                         st.rerun()
 
@@ -115,20 +142,14 @@ def render_location_tab():
                     "Synced": "Yes" if synced else "Local",
                 })
 
-                st.session_state.queue_loc_val = ""
-                st.session_state.last_selected_queue_id = None
-                st.session_state.queue_cam_active = False
-                st.session_state.cam_reset_idx += 1
-                st.success(f"Located **{cp}** (x{int(qty_val)}) -> **{clean_loc}**")
+                st.session_state.reset_queue_state = True
+                st.toast(f"Located {cp} (x{int(qty_val)}) -> {clean_loc}")
                 st.rerun()
 
         if skip_btn:
             state["queue"] = [q for q in queue if q["id"] != sel_item["id"]]
             save_sync_state(state)
-            st.session_state.queue_loc_val = ""
-            st.session_state.last_selected_queue_id = None
-            st.session_state.queue_cam_active = False
-            st.session_state.cam_reset_idx += 1
+            st.session_state.reset_queue_state = True
             st.rerun()
 
     # 2. Manual / Live camera scan for any extra part
@@ -151,13 +172,13 @@ def render_location_tab():
                         st.session_state.manual_part_val = clean_manual_scan
                         if not st.session_state.manual_bin_val and clean_manual_scan in saved_locs:
                             st.session_state.manual_bin_val = saved_locs[clean_manual_scan]
-                        st.session_state.manual_cam_active = False
+                        st.session_state.close_manual_cam = True
                         st.toast(f"Scanned Part#: {clean_manual_scan}")
                         st.rerun()
                 else:
                     if clean_manual_scan != st.session_state.manual_bin_val:
                         st.session_state.manual_bin_val = clean_manual_scan
-                        st.session_state.manual_cam_active = False
+                        st.session_state.close_manual_cam = True
                         st.toast(f"Scanned Bin: {clean_manual_scan}")
                         st.rerun()
 
@@ -202,11 +223,8 @@ def render_location_tab():
                         "Synced": "Yes" if synced else "Local",
                     })
 
-                    st.session_state.manual_part_val = ""
-                    st.session_state.manual_bin_val = ""
-                    st.session_state.manual_cam_active = False
-                    st.session_state.cam_reset_idx += 1
-                    st.success(f"Located **{cp}** (x{int(qty_in)}) -> **{chosen_bin}**")
+                    st.session_state.reset_manual_state = True
+                    st.toast(f"Located {cp} (x{int(qty_in)}) -> {chosen_bin}")
                     st.rerun()
 
     # 3. Completed put-away summary & CSV download
