@@ -3,5 +3,4 @@ pymupdf
 pandas
 numpy
 pillow
-easyocr
-opencv-python-headless
+streamlit-code-scanner
