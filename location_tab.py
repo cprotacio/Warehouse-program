@@ -24,7 +24,6 @@ def queue_stock_for_location(make_code, part_num, qty, order_ref=""):
 
 
 def render_location_tab():
-    # Initialize session state variables safely
     if "loc_completed" not in st.session_state:
         st.session_state.loc_completed = []
     if "cam_reset_idx" not in st.session_state:
@@ -38,7 +37,6 @@ def render_location_tab():
     if "manual_bin_val" not in st.session_state:
         st.session_state.manual_bin_val = ""
 
-    # Header & manual sync refresh
     h1, h2 = st.columns([3, 1])
     h1.subheader("Mobile Location Allocation (Cloud Sync)")
     if h2.button("Refresh Queue", use_container_width=True):
@@ -53,31 +51,26 @@ def render_location_tab():
     else:
         st.caption("Cloud Sync: Offline / Local Mode (check Secrets to enable sync)")
 
-    # =========================================================================
-    # 1. QUEUE SENT AUTOMATICALLY FROM TAB 1 / TAB 2
-    # =========================================================================
+    # 1. Queue sent automatically from Tab 1 / Tab 2
     if queue:
         st.info(f"**{len(queue)} non-order item(s)** waiting to be located:")
         options = {f"{item['Part#']} (Qty: {item['Qty']})": item for item in queue}
         selected_label = st.selectbox("Select part in hand:", list(options.keys()))
         sel_item = options[selected_label]
 
-        # Auto-fill suggested bin whenever you switch to a different queued item
         if sel_item["id"] != st.session_state.last_selected_queue_id:
             st.session_state.last_selected_queue_id = sel_item["id"]
             st.session_state.queue_loc_val = sel_item.get("Suggested_Loc", "")
 
-        # Live in-browser rear camera scanner (no app switch, no page reload)
         with st.container(border=True):
             st.markdown("**Scan Shelf / Bin Barcode**")
-            scanned_bin = code_scanner(key=f"scan_queue_bin_{st.session_state.cam_reset_idx}")
+            scanned_bin = qrcode_scanner(key=f"scan_queue_bin_{st.session_state.cam_reset_idx}")
             if scanned_bin:
                 clean_bin_scan = scanned_bin.strip().upper()
                 if clean_bin_scan and clean_bin_scan != st.session_state.queue_loc_val:
                     st.session_state.queue_loc_val = clean_bin_scan
                     st.toast(f"Scanned Bin: {clean_bin_scan}")
 
-        # Form without clear_on_submit=True so scanned values stay visible
         with st.form("queue_loc_form"):
             loc_val = st.text_input(
                 "Assign Bin / Shelf Location:",
@@ -115,7 +108,6 @@ def render_location_tab():
                     "Synced": "Yes" if synced else "Local",
                 })
 
-                # Reset form & scanner for the next item
                 st.session_state.queue_loc_val = ""
                 st.session_state.last_selected_queue_id = None
                 st.session_state.cam_reset_idx += 1
@@ -130,9 +122,7 @@ def render_location_tab():
             st.session_state.cam_reset_idx += 1
             st.rerun()
 
-    # =========================================================================
-    # 2. MANUAL / LIVE CAMERA SCAN FOR ANY EXTRA PART
-    # =========================================================================
+    # 2. Manual / Live camera scan for any extra part
     with st.expander("Scan / Enter Another Part Manually", expanded=not bool(queue)):
         scan_target = st.radio(
             "Camera Scanner Target:",
@@ -141,13 +131,12 @@ def render_location_tab():
             key=f"scan_target_{st.session_state.cam_reset_idx}"
         )
 
-       scanned_manual = qrcode_scanner(key=f"scan_manual_{st.session_state.cam_reset_idx}")
+        scanned_manual = qrcode_scanner(key=f"scan_manual_{st.session_state.cam_reset_idx}")
         if scanned_manual:
             clean_manual_scan = scanned_manual.strip().upper()
             if scan_target == "Scan Part# Barcode":
                 if clean_manual_scan != st.session_state.manual_part_val:
                     st.session_state.manual_part_val = clean_manual_scan
-                    # Auto-fill existing saved bin if this part already has one
                     if not st.session_state.manual_bin_val and clean_manual_scan in saved_locs:
                         st.session_state.manual_bin_val = saved_locs[clean_manual_scan]
                     st.toast(f"Scanned Part#: {clean_manual_scan}")
@@ -197,16 +186,13 @@ def render_location_tab():
                         "Synced": "Yes" if synced else "Local",
                     })
 
-                    # Reset manual form & scanner
                     st.session_state.manual_part_val = ""
                     st.session_state.manual_bin_val = ""
                     st.session_state.cam_reset_idx += 1
                     st.success(f"Located **{cp}** (x{int(qty_in)}) -> **{chosen_bin}**")
                     st.rerun()
 
-    # =========================================================================
-    # 3. COMPLETED PUT-AWAY SUMMARY & CSV DOWNLOAD
-    # =========================================================================
+    # 3. Completed put-away summary & CSV download
     if st.session_state.loc_completed:
         st.divider()
         st.subheader("Allocated This Session")
