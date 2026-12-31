@@ -3,4 +3,4 @@ pymupdf
 pandas
 numpy
 pillow
-streamlit-code-scanner
+streamlit-qrcode-scanner
