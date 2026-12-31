@@ -1,9 +1,61 @@
+import re
 import streamlit as st
 import pandas as pd
 from datetime import datetime
+from PIL import Image, ImageOps
+import zxingcpp
 from streamlit_qrcode_scanner import qrcode_scanner
 from part_lookup import lookup_part_info, save_to_cache
 from gist_sync import load_sync_state, save_sync_state
+
+
+def clean_oem_part_barcode(raw_codes):
+    """
+    Takes a single string or a list of scanned strings from an OEM label
+    (GM, BMW, Audi, Honda, Subaru, Isuzu) and extracts the clean Part#.
+    """
+    if isinstance(raw_codes, str):
+        codes = [raw_codes]
+    else:
+        codes = list(raw_codes)
+
+    cleaned_candidates = []
+    for raw in codes:
+        val = raw.strip().upper()
+        if not val:
+            continue
+
+        # Handle VAG / BMW / GS1 composite DataMatrix strings (often separated by spaces, RS, or GS chars)
+        tokens = re.split(r"[\s\x1d\x1e\x04]+", val)
+        for tok in tokens:
+            # Skip obvious Qty (Q1), Serial (S...), or Batch (1T...) AIAG tags when multiple barcodes exist
+            if len(codes) > 1 and re.match(r"^(Q\d+|S[A-Z0-9]+|1T[A-Z0-9]+|3S[A-Z0-9]+)$", tok):
+                continue
+
+            # Strip standard AIAG / GM / Isuzu / Honda part prefixes: "1P" or leading "P" before alphanumeric
+            tok_clean = re.sub(r"^(1P|P)(?=[A-Z0-9]{5,})", "", tok)
+            cleaned_candidates.append(tok_clean)
+
+    # Prefer candidates that look like real part numbers (at least 5 chars, has digits)
+    for cand in cleaned_candidates:
+        if len(cand) >= 5 and any(ch.isdigit() for ch in cand):
+            return cand
+
+    return cleaned_candidates[0] if cleaned_candidates else ""
+
+
+def decode_photo_barcodes(uploaded_photo):
+    """Decodes all 1D/2D barcodes (DataMatrix, Code128, Code39, QR) from a high-res photo."""
+    img = Image.open(uploaded_photo)
+    img = ImageOps.exif_transpose(img)  # Fix mobile rotation
+    results = zxingcpp.read_barcodes(img)
+
+    # Retry with grayscale + autocontrast if glare/low-contrast hid the barcode
+    if not results:
+        gray = ImageOps.autocontrast(img.convert("L"))
+        results = zxingcpp.read_barcodes(gray)
+
+    return [r.text for r in results if r.text]
 
 
 def queue_stock_for_location(make_code, part_num, qty, order_ref=""):
@@ -42,7 +94,6 @@ def render_location_tab():
         if k not in st.session_state:
             st.session_state[k] = v
 
-    # Handle pending camera closures after a successful scan
     if st.session_state.close_queue_cam:
         st.session_state.queue_cam_active = False
         st.session_state.close_queue_cam = False
@@ -51,7 +102,6 @@ def render_location_tab():
         st.session_state.manual_cam_active = False
         st.session_state.close_manual_cam = False
 
-    # Handle pending full resets after form submissions
     if st.session_state.reset_queue_state:
         st.session_state.queue_loc_val = ""
         st.session_state.last_selected_queue_id = None
@@ -96,14 +146,31 @@ def render_location_tab():
         with st.container(border=True):
             cam_on = st.toggle("Open Camera to Scan Bin Barcode", key="queue_cam_active")
             if cam_on:
-                scanned_bin = qrcode_scanner(key=f"scan_queue_bin_{st.session_state.cam_reset_idx}")
-                if scanned_bin:
-                    clean_bin_scan = scanned_bin.strip().upper()
-                    if clean_bin_scan and clean_bin_scan != st.session_state.queue_loc_val:
-                        st.session_state.queue_loc_val = clean_bin_scan
-                        st.session_state.close_queue_cam = True
-                        st.toast(f"Scanned Bin: {clean_bin_scan}")
-                        st.rerun()
+                q_mode = st.radio(
+                    "Scanner Mode:",
+                    ["Live Video", "Snap Photo (High-Res)"],
+                    horizontal=True,
+                    key=f"q_mode_{st.session_state.cam_reset_idx}"
+                )
+                scanned_bin = ""
+                if q_mode == "Live Video":
+                    raw_scan = qrcode_scanner(key=f"scan_queue_bin_{st.session_state.cam_reset_idx}")
+                    if raw_scan:
+                        scanned_bin = raw_scan.strip().upper()
+                else:
+                    photo = st.camera_input("Take photo of Bin barcode", key=f"photo_q_bin_{st.session_state.cam_reset_idx}")
+                    if photo:
+                        found = decode_photo_barcodes(photo)
+                        if found:
+                            scanned_bin = found[0].strip().upper()
+                        else:
+                            st.warning("No barcode detected in photo — try getting closer or reducing glare.")
+
+                if scanned_bin and scanned_bin != st.session_state.queue_loc_val:
+                    st.session_state.queue_loc_val = scanned_bin
+                    st.session_state.close_queue_cam = True
+                    st.toast(f"Scanned Bin: {scanned_bin}")
+                    st.rerun()
 
         with st.form("queue_loc_form"):
             loc_val = st.text_input(
@@ -158,17 +225,37 @@ def render_location_tab():
 
         if manual_cam_on:
             scan_target = st.radio(
-                "Camera Scanner Target:",
+                "1. What are you scanning?",
                 ["Scan Part# Barcode", "Scan Bin / Shelf Barcode"],
                 horizontal=True,
                 key=f"scan_target_{st.session_state.cam_reset_idx}"
             )
+            scan_mode = st.radio(
+                "2. Camera Mode:",
+                ["Snap Photo (Best for OEM / Tiny Labels)", "Live Video (Fast)"],
+                horizontal=True,
+                key=f"scan_mode_{st.session_state.cam_reset_idx}"
+            )
 
-            scanned_manual = qrcode_scanner(key=f"scan_manual_{st.session_state.cam_reset_idx}")
-            if scanned_manual:
-                clean_manual_scan = scanned_manual.strip().upper()
+            raw_results = []
+            if scan_mode == "Live Video (Fast)":
+                scanned_manual = qrcode_scanner(key=f"scan_manual_{st.session_state.cam_reset_idx}")
+                if scanned_manual:
+                    raw_results = [scanned_manual]
+            else:
+                photo_manual = st.camera_input(
+                    "Take clear photo of OEM / Bin label",
+                    key=f"photo_manual_{st.session_state.cam_reset_idx}"
+                )
+                if photo_manual:
+                    raw_results = decode_photo_barcodes(photo_manual)
+                    if not raw_results:
+                        st.warning("No barcode detected — hold steady, fill the frame, and avoid light glare.")
+
+            if raw_results:
                 if scan_target == "Scan Part# Barcode":
-                    if clean_manual_scan != st.session_state.manual_part_val:
+                    clean_manual_scan = clean_oem_part_barcode(raw_results)
+                    if clean_manual_scan and clean_manual_scan != st.session_state.manual_part_val:
                         st.session_state.manual_part_val = clean_manual_scan
                         if not st.session_state.manual_bin_val and clean_manual_scan in saved_locs:
                             st.session_state.manual_bin_val = saved_locs[clean_manual_scan]
@@ -176,10 +263,11 @@ def render_location_tab():
                         st.toast(f"Scanned Part#: {clean_manual_scan}")
                         st.rerun()
                 else:
-                    if clean_manual_scan != st.session_state.manual_bin_val:
-                        st.session_state.manual_bin_val = clean_manual_scan
+                    clean_bin_scan = raw_results[0].strip().upper()
+                    if clean_bin_scan and clean_bin_scan != st.session_state.manual_bin_val:
+                        st.session_state.manual_bin_val = clean_bin_scan
                         st.session_state.close_manual_cam = True
-                        st.toast(f"Scanned Bin: {clean_manual_scan}")
+                        st.toast(f"Scanned Bin: {clean_bin_scan}")
                         st.rerun()
 
         with st.form("manual_loc_form"):
@@ -199,7 +287,7 @@ def render_location_tab():
             sub = st.form_submit_button("Allocate Location", type="primary", use_container_width=True)
 
         if sub:
-            cp = part_in.strip().upper()
+            cp = clean_oem_part_barcode(part_in)
             if not cp:
                 st.error("Scan or enter a Part# first.")
             else:
