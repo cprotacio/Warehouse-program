@@ -1,6 +1,5 @@
 import streamlit as st
 import pandas as pd
-import re
 from datetime import datetime
 from streamlit_qrcode_scanner import qrcode_scanner
 from part_lookup import lookup_part_info, save_to_cache
@@ -36,6 +35,10 @@ def render_location_tab():
         st.session_state.manual_part_val = ""
     if "manual_bin_val" not in st.session_state:
         st.session_state.manual_bin_val = ""
+    if "queue_cam_active" not in st.session_state:
+        st.session_state.queue_cam_active = False
+    if "manual_cam_active" not in st.session_state:
+        st.session_state.manual_cam_active = False
 
     h1, h2 = st.columns([3, 1])
     h1.subheader("Mobile Location Allocation (Cloud Sync)")
@@ -62,14 +65,18 @@ def render_location_tab():
             st.session_state.last_selected_queue_id = sel_item["id"]
             st.session_state.queue_loc_val = sel_item.get("Suggested_Loc", "")
 
+        # Camera stays OFF until user taps the toggle
         with st.container(border=True):
-            st.markdown("**Scan Shelf / Bin Barcode**")
-            scanned_bin = qrcode_scanner(key=f"scan_queue_bin_{st.session_state.cam_reset_idx}")
-            if scanned_bin:
-                clean_bin_scan = scanned_bin.strip().upper()
-                if clean_bin_scan and clean_bin_scan != st.session_state.queue_loc_val:
-                    st.session_state.queue_loc_val = clean_bin_scan
-                    st.toast(f"Scanned Bin: {clean_bin_scan}")
+            cam_on = st.toggle("Open Camera to Scan Bin Barcode", key="queue_cam_active")
+            if cam_on:
+                scanned_bin = qrcode_scanner(key=f"scan_queue_bin_{st.session_state.cam_reset_idx}")
+                if scanned_bin:
+                    clean_bin_scan = scanned_bin.strip().upper()
+                    if clean_bin_scan and clean_bin_scan != st.session_state.queue_loc_val:
+                        st.session_state.queue_loc_val = clean_bin_scan
+                        st.session_state.queue_cam_active = False
+                        st.toast(f"Scanned Bin: {clean_bin_scan}")
+                        st.rerun()
 
         with st.form("queue_loc_form"):
             loc_val = st.text_input(
@@ -110,6 +117,7 @@ def render_location_tab():
 
                 st.session_state.queue_loc_val = ""
                 st.session_state.last_selected_queue_id = None
+                st.session_state.queue_cam_active = False
                 st.session_state.cam_reset_idx += 1
                 st.success(f"Located **{cp}** (x{int(qty_val)}) -> **{clean_loc}**")
                 st.rerun()
@@ -119,31 +127,39 @@ def render_location_tab():
             save_sync_state(state)
             st.session_state.queue_loc_val = ""
             st.session_state.last_selected_queue_id = None
+            st.session_state.queue_cam_active = False
             st.session_state.cam_reset_idx += 1
             st.rerun()
 
     # 2. Manual / Live camera scan for any extra part
     with st.expander("Scan / Enter Another Part Manually", expanded=not bool(queue)):
-        scan_target = st.radio(
-            "Camera Scanner Target:",
-            ["Scan Part# Barcode", "Scan Bin / Shelf Barcode"],
-            horizontal=True,
-            key=f"scan_target_{st.session_state.cam_reset_idx}"
-        )
+        manual_cam_on = st.toggle("Open Camera to Scan Barcode", key="manual_cam_active")
 
-        scanned_manual = qrcode_scanner(key=f"scan_manual_{st.session_state.cam_reset_idx}")
-        if scanned_manual:
-            clean_manual_scan = scanned_manual.strip().upper()
-            if scan_target == "Scan Part# Barcode":
-                if clean_manual_scan != st.session_state.manual_part_val:
-                    st.session_state.manual_part_val = clean_manual_scan
-                    if not st.session_state.manual_bin_val and clean_manual_scan in saved_locs:
-                        st.session_state.manual_bin_val = saved_locs[clean_manual_scan]
-                    st.toast(f"Scanned Part#: {clean_manual_scan}")
-            else:
-                if clean_manual_scan != st.session_state.manual_bin_val:
-                    st.session_state.manual_bin_val = clean_manual_scan
-                    st.toast(f"Scanned Bin: {clean_manual_scan}")
+        if manual_cam_on:
+            scan_target = st.radio(
+                "Camera Scanner Target:",
+                ["Scan Part# Barcode", "Scan Bin / Shelf Barcode"],
+                horizontal=True,
+                key=f"scan_target_{st.session_state.cam_reset_idx}"
+            )
+
+            scanned_manual = qrcode_scanner(key=f"scan_manual_{st.session_state.cam_reset_idx}")
+            if scanned_manual:
+                clean_manual_scan = scanned_manual.strip().upper()
+                if scan_target == "Scan Part# Barcode":
+                    if clean_manual_scan != st.session_state.manual_part_val:
+                        st.session_state.manual_part_val = clean_manual_scan
+                        if not st.session_state.manual_bin_val and clean_manual_scan in saved_locs:
+                            st.session_state.manual_bin_val = saved_locs[clean_manual_scan]
+                        st.session_state.manual_cam_active = False
+                        st.toast(f"Scanned Part#: {clean_manual_scan}")
+                        st.rerun()
+                else:
+                    if clean_manual_scan != st.session_state.manual_bin_val:
+                        st.session_state.manual_bin_val = clean_manual_scan
+                        st.session_state.manual_cam_active = False
+                        st.toast(f"Scanned Bin: {clean_manual_scan}")
+                        st.rerun()
 
         with st.form("manual_loc_form"):
             part_in = st.text_input(
@@ -188,6 +204,7 @@ def render_location_tab():
 
                     st.session_state.manual_part_val = ""
                     st.session_state.manual_bin_val = ""
+                    st.session_state.manual_cam_active = False
                     st.session_state.cam_reset_idx += 1
                     st.success(f"Located **{cp}** (x{int(qty_in)}) -> **{chosen_bin}**")
                     st.rerun()
