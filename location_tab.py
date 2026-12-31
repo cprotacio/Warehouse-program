@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import re
 from datetime import datetime
-from streamlit_code_scanner import code_scanner
+from streamlit_qrcode_scanner import qrcode_scanner
 from part_lookup import lookup_part_info, save_to_cache
 from gist_sync import load_sync_state, save_sync_state
 
