@@ -141,7 +141,7 @@ def render_location_tab():
             key=f"scan_target_{st.session_state.cam_reset_idx}"
         )
 
-        scanned_manual = code_scanner(key=f"scan_manual_{st.session_state.cam_reset_idx}")
+       scanned_manual = qrcode_scanner(key=f"scan_manual_{st.session_state.cam_reset_idx}")
         if scanned_manual:
             clean_manual_scan = scanned_manual.strip().upper()
             if scan_target == "Scan Part# Barcode":
