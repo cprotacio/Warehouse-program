@@ -5,11 +5,26 @@ import re
 from datetime import datetime
 from delivery_pdf import build_delivery_pdf
 from importer import parse_uploaded_sheet, COLUMNS
+from database import db_load_tracker, db_save_tracker
 
 DB_FILE = "order_tracker.csv"
 DISPLAY_COLS = [c for c in COLUMNS if c not in ("Type", "Status")]
 
 def load_tracker():
+    # Try Neon PostgreSQL first
+    try:
+        df = db_load_tracker(DISPLAY_COLS)
+        if df is not None:
+            for c in DISPLAY_COLS:
+                if c not in df.columns:
+                    df[c] = "1" if c in ("Qty Req", "Qty Rcv") else ""
+            # Keep local CSV synced as offline backup
+            df[DISPLAY_COLS].to_csv(DB_FILE, index=False)
+            return df[DISPLAY_COLS]
+    except Exception:
+        pass
+
+    # Fallback to local CSV if offline
     if os.path.exists(DB_FILE):
         try:
             df = pd.read_csv(DB_FILE, dtype=str).fillna("")
@@ -24,7 +39,14 @@ def load_tracker():
     return pd.DataFrame(columns=DISPLAY_COLS)
 
 def save_tracker(df):
-    df[DISPLAY_COLS].to_csv(DB_FILE, index=False)
+    clean_df = df[DISPLAY_COLS].fillna("")
+    # Save local backup immediately
+    try:
+        clean_df.to_csv(DB_FILE, index=False)
+    except Exception:
+        pass
+    # Save to Neon PostgreSQL
+    db_save_tracker(clean_df)
 
 def add_order_record(order_num, make_str, part_num, qty, status="DELIVERED", notes="", qty_req=None):
     df = load_tracker()
