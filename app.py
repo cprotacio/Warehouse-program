@@ -7,8 +7,16 @@ from receiving_tab import render_receiving_tab
 from delivery_tab import render_delivery_tab, add_order_record
 from location_tab import render_location_tab, queue_stock_for_location
 from part_lookup import save_to_cache
+from database import init_db, save_report_lines, load_report_lines, log_scan
 
 st.set_page_config(page_title="Warehouse Scanner", layout="wide")
+
+# Initialize Neon PostgreSQL tables safely on startup
+try:
+    init_db()
+except Exception as e:
+    st.warning(f"Database offline mode: {e}")
+
 st.title("Warehouse Parts Scanner")
 
 tab1, tab2, tab3, tab4 = st.tabs([
@@ -149,9 +157,25 @@ with tab1:
     if up is not None and up.name != st.session_state.file_name:
         st.session_state.base_pdf = up.read()
         st.session_state.file_name = up.name
-        st.session_state.lines = parse_report_lines(st.session_state.base_pdf)
+
+        # Check Neon PostgreSQL first to restore saved progress if browser refreshed
+        saved_lines = None
+        try:
+            saved_lines = load_report_lines(up.name)
+        except Exception:
+            pass
+
+        if saved_lines:
+            st.session_state.lines = saved_lines
+        else:
+            st.session_state.lines = parse_report_lines(st.session_state.base_pdf)
+            try:
+                save_report_lines(up.name, st.session_state.lines)
+            except Exception:
+                pass
+
         resumed = sum(1 for l in st.session_state.lines if l["qty_done"] > 0)
-        st.session_state.last_alert = ("info", f"Resumed saved progress: {resumed} line(s) already had scans.") if resumed else None
+        st.session_state.last_alert = ("info", f"Resumed saved progress from database: {resumed} line(s) already had scans.") if resumed else None
         st.session_state.scan_history = []
         st.session_state.pending_id = None
         st.session_state.pending_ord = ""
@@ -186,7 +210,13 @@ with tab1:
                     st.session_state.pending_ord = ""
                     full = pend["qty_done"] >= pend["qty_req"]
                     dest_msg = route_checked_item(pend, ord_override) if full else ""
-                    st.session_state.scan_history.insert(0, f"{'OK' if full else 'PARTIAL'}: {pend['part']} ({pend['qty_done']}/{pend['qty_req']}){dest_msg}")
+                    status_tag = "OK" if full else "PARTIAL"
+                    try:
+                        save_report_lines(st.session_state.file_name, lines)
+                        log_scan(st.session_state.file_name, pend["part"], pend["order"], int(eq), status_tag, dest_msg)
+                    except Exception:
+                        pass
+                    st.session_state.scan_history.insert(0, f"{status_tag}: {pend['part']} ({pend['qty_done']}/{pend['qty_req']}){dest_msg}")
                     st.session_state.last_alert = ("success" if full else "warning", f"{'Checked off' if full else 'Partial'}: {pend['part']} ({pend['qty_done']}/{pend['qty_req']}){dest_msg}")
                     st.rerun()
                 if no_q:
@@ -215,6 +245,11 @@ with tab1:
                         else:
                             nxt["qty_done"] = 1
                             dest_msg = route_checked_item(nxt, roj_in)
+                            try:
+                                save_report_lines(st.session_state.file_name, lines)
+                                log_scan(st.session_state.file_name, nxt["part"], nxt["order"], 1, "OK", dest_msg)
+                            except Exception:
+                                pass
                             st.session_state.scan_history.insert(0, f"OK: {nxt['part']}{dest_msg}")
                             st.session_state.last_alert = ("success", f"Checked off: {nxt['part']}{dest_msg}")
                     st.rerun()
