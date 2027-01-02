@@ -2,6 +2,7 @@ import streamlit as st
 import pymupdf as fitz
 import pandas as pd
 import urllib.parse
+import os
 from datetime import datetime
 from delivery_tab import add_order_record
 from location_tab import queue_stock_for_location
@@ -12,6 +13,30 @@ from database import (
     sync_receiving_edits,
     archive_current_receiving,
 )
+
+LOCAL_RCV_FILE = "receiving_backup.csv"
+RCV_COLS = ["Make", "Shipment#", "Order#", "Part#", "Description", "Qty", "Status", "Time", "Loc_Queued"]
+
+def _read_local_rcv():
+    if os.path.exists(LOCAL_RCV_FILE):
+        try:
+            df = pd.read_csv(LOCAL_RCV_FILE, dtype=str).fillna("")
+            if not df.empty:
+                df["Qty"] = pd.to_numeric(df["Qty"], errors="coerce").fillna(1).astype(int)
+                df["Loc_Queued"] = df["Loc_Queued"].astype(str).str.lower() == "true"
+                return df.to_dict("records")
+        except Exception:
+            pass
+    return []
+
+def _write_local_rcv(items):
+    try:
+        if items:
+            pd.DataFrame(items)[RCV_COLS].to_csv(LOCAL_RCV_FILE, index=False)
+        elif os.path.exists(LOCAL_RCV_FILE):
+            os.remove(LOCAL_RCV_FILE)
+    except Exception:
+        pass
 
 def build_receiving_pdf(make_name, ref_num, items):
     doc = fitz.open()
@@ -53,12 +78,14 @@ def render_receiving_tab():
     if "pending_rcv" not in st.session_state:
         st.session_state.pending_rcv = None
 
-    # Always pull latest active receiving list from Neon PostgreSQL
+    # Try Neon PostgreSQL first; fall back to local CSV backup if offline
     try:
-        st.session_state.rcv_items = load_active_receiving()
+        db_items = load_active_receiving()
+        st.session_state.rcv_items = db_items
+        _write_local_rcv(db_items)
     except Exception:
-        if "rcv_items" not in st.session_state:
-            st.session_state.rcv_items = []
+        if "rcv_items" not in st.session_state or not st.session_state.rcv_items:
+            st.session_state.rcv_items = _read_local_rcv()
 
     st.subheader("Received But No Binning")
     cm, cs_num, cr, cc = st.columns([1.1, 1.6, 1.8, 0.8])
@@ -66,10 +93,8 @@ def render_receiving_tab():
     ship_in = cs_num.text_input("Shipment#", placeholder="e.g. SHP-10492")
     ref_in = cr.text_input("Connote / Ref (Optional)")
     if cc.button("Clear List"):
-        try:
-            archive_current_receiving()
-        except Exception:
-            pass
+        archive_current_receiving()
+        _write_local_rcv([])
         st.session_state.rcv_items = []
         st.session_state.pending_rcv = None
         st.rerun()
@@ -114,6 +139,26 @@ def render_receiving_tab():
                     queue_stock_for_location(det_make, cp, int(rq), csh_clean or co_clean)
                     queued_flag = True
 
+                # Update local list immediately so offline mode works seamlessly
+                ex = next(
+                    (i for i in st.session_state.rcv_items if i["Part#"] == cp and i.get("Shipment#", "") == csh_clean and i.get("Order#", "") == co_clean),
+                    None,
+                )
+                if ex:
+                    ex["Qty"] = int(ex["Qty"]) + int(rq)
+                    ex["Time"] = nt
+                    ex["Description"] = final_desc
+                    if queued_flag:
+                        ex["Loc_Queued"] = True
+                else:
+                    st.session_state.rcv_items.append({
+                        "Make": det_make, "Shipment#": csh_clean, "Order#": co_clean,
+                        "Part#": cp, "Description": final_desc, "Qty": int(rq),
+                        "Status": status_label, "Time": nt, "Loc_Queued": queued_flag,
+                    })
+                _write_local_rcv(st.session_state.rcv_items)
+
+                # Push to Neon PostgreSQL (fails silently if offline)
                 upsert_received_item(
                     det_make, csh_clean, co_clean, cp, final_desc,
                     int(rq), status_label, nt, queued_flag
@@ -163,9 +208,10 @@ def render_receiving_tab():
                 for rec in live_records:
                     if rec.get("Part#") and rec.get("Description") and rec["Description"] != "UNKNOWN PART":
                         save_to_cache(rec["Part#"], rec["Description"])
+                _write_local_rcv(live_records)
                 sync_receiving_edits(live_records)
                 st.session_state.rcv_items = live_records
-                st.success("Changes saved to database!")
+                st.success("Changes saved!")
                 st.rerun()
 
             if b_loc.button("Send Stock to Phone"):
@@ -181,6 +227,7 @@ def render_receiving_tab():
                         )
                         rec["Loc_Queued"] = True
                         sent_now += 1
+                _write_local_rcv(live_records)
                 sync_receiving_edits(live_records)
                 st.session_state.rcv_items = live_records
                 if sent_now:
