@@ -6,6 +6,7 @@ from collections import Counter
 from receiving_tab import render_receiving_tab
 from delivery_tab import render_delivery_tab, add_order_record
 from location_tab import render_location_tab, queue_stock_for_location
+from history_tab import render_history_tab
 from part_lookup import save_to_cache
 from database import init_db, save_report_lines, load_report_lines, log_scan
 
@@ -19,11 +20,12 @@ except Exception as e:
 
 st.title("Warehouse Parts Scanner")
 
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "Binning Report Check-Off",
     "Received But No Binning",
     "Order Delivery Tracker (ROJ / ...J)",
-    "Location Allocation (Mobile)"
+    "Location Allocation (Mobile)",
+    "Inventory & History Search"
 ])
 
 def parse_report_lines(pdf_bytes):
@@ -295,3 +297,6 @@ with tab3:
 
 with tab4:
     render_location_tab()
+
+with tab5:
+    render_history_tab()
