@@ -6,6 +6,12 @@ from datetime import datetime
 from delivery_tab import add_order_record
 from location_tab import queue_stock_for_location
 from part_lookup import lookup_part_info, save_to_cache
+from database import (
+    load_active_receiving,
+    upsert_received_item,
+    sync_receiving_edits,
+    archive_current_receiving,
+)
 
 def build_receiving_pdf(make_name, ref_num, items):
     doc = fitz.open()
@@ -44,10 +50,15 @@ def build_receiving_pdf(make_name, ref_num, items):
     return out
 
 def render_receiving_tab():
-    if "rcv_items" not in st.session_state:
-        st.session_state.rcv_items = []
     if "pending_rcv" not in st.session_state:
         st.session_state.pending_rcv = None
+
+    # Always pull latest active receiving list from Neon PostgreSQL
+    try:
+        st.session_state.rcv_items = load_active_receiving()
+    except Exception:
+        if "rcv_items" not in st.session_state:
+            st.session_state.rcv_items = []
 
     st.subheader("Received But No Binning")
     cm, cs_num, cr, cc = st.columns([1.1, 1.6, 1.8, 0.8])
@@ -55,6 +66,10 @@ def render_receiving_tab():
     ship_in = cs_num.text_input("Shipment#", placeholder="e.g. SHP-10492")
     ref_in = cr.text_input("Connote / Ref (Optional)")
     if cc.button("Clear List"):
+        try:
+            archive_current_receiving()
+        except Exception:
+            pass
         st.session_state.rcv_items = []
         st.session_state.pending_rcv = None
         st.rerun()
@@ -99,21 +114,10 @@ def render_receiving_tab():
                     queue_stock_for_location(det_make, cp, int(rq), csh_clean or co_clean)
                     queued_flag = True
 
-                ex = next(
-                    (i for i in st.session_state.rcv_items if i["Part#"] == cp and i.get("Shipment#", "") == csh_clean and i.get("Order#", "") == co_clean),
-                    None,
+                upsert_received_item(
+                    det_make, csh_clean, co_clean, cp, final_desc,
+                    int(rq), status_label, nt, queued_flag
                 )
-                if ex:
-                    ex["Qty"] = int(ex["Qty"]) + int(rq)
-                    ex["Time"] = nt
-                    if queued_flag:
-                        ex["Loc_Queued"] = True
-                else:
-                    st.session_state.rcv_items.append({
-                        "Make": det_make, "Shipment#": csh_clean, "Order#": co_clean,
-                        "Part#": cp, "Description": final_desc, "Qty": int(rq),
-                        "Status": status_label, "Time": nt, "Loc_Queued": queued_flag,
-                    })
                 st.session_state.pending_rcv = None
                 st.rerun()
 
@@ -159,8 +163,9 @@ def render_receiving_tab():
                 for rec in live_records:
                     if rec.get("Part#") and rec.get("Description") and rec["Description"] != "UNKNOWN PART":
                         save_to_cache(rec["Part#"], rec["Description"])
+                sync_receiving_edits(live_records)
                 st.session_state.rcv_items = live_records
-                st.success("Changes saved!")
+                st.success("Changes saved to database!")
                 st.rerun()
 
             if b_loc.button("Send Stock to Phone"):
@@ -176,6 +181,7 @@ def render_receiving_tab():
                         )
                         rec["Loc_Queued"] = True
                         sent_now += 1
+                sync_receiving_edits(live_records)
                 st.session_state.rcv_items = live_records
                 if sent_now:
                     st.success(f"Sent {sent_now} item(s) to Phone Location Queue!")
