@@ -5,3 +5,4 @@ numpy
 pillow
 zxing-cpp
 streamlit-qrcode-scanner
+psycopg2-binary
