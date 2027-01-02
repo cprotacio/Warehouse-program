@@ -4,7 +4,8 @@ import pandas as pd
 from datetime import datetime
 
 def get_conn():
-    return psycopg2.connect(st.secrets["DB_URL"])
+    # Fails fast after 4 seconds if warehouse Wi-Fi drops, preventing app freezes
+    return psycopg2.connect(st.secrets["DB_URL"], connect_timeout=4)
 
 def init_db():
     with get_conn() as conn:
@@ -66,40 +67,49 @@ def init_db():
 
 # --- TAB 1: BINNING REPORT ---
 def save_report_lines(report_name, lines):
-    now = datetime.now()
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            for l in lines:
-                cur.execute("""
-                    INSERT INTO report_lines VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    ON CONFLICT (report_name, line_id) DO UPDATE SET
-                        qty_done = EXCLUDED.qty_done,
-                        already_routed = EXCLUDED.already_routed,
-                        updated_at = EXCLUDED.updated_at
-                """, (
-                    report_name, l["id"], l["page"], l["order"], l["make"], l["part"],
-                    l["qty_req"], l["qty_done"], bool(l["already_routed"]), l["chk_x"],
-                    l["rect"][0], l["rect"][1], l["rect"][2], l["rect"][3], now
-                ))
-        conn.commit()
+    try:
+        now = datetime.now()
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                for l in lines:
+                    cur.execute("""
+                        INSERT INTO report_lines VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                        ON CONFLICT (report_name, line_id) DO UPDATE SET
+                            qty_done = EXCLUDED.qty_done,
+                            already_routed = EXCLUDED.already_routed,
+                            updated_at = EXCLUDED.updated_at
+                    """, (
+                        report_name, l["id"], l["page"], l["order"], l["make"], l["part"],
+                        l["qty_req"], l["qty_done"], bool(l["already_routed"]), l["chk_x"],
+                        l["rect"][0], l["rect"][1], l["rect"][2], l["rect"][3], now
+                    ))
+            conn.commit()
+    except Exception:
+        pass
 
 def load_report_lines(report_name):
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT line_id, page, order_num, make, part, qty_req, qty_done, already_routed, chk_x, rect_x0, rect_y0, rect_x1, rect_y1 FROM report_lines WHERE report_name = %s", (report_name,))
-            rows = cur.fetchall()
-    return None if not rows else [
-        {"id": r[0], "page": r[1], "order": r[2], "make": r[3], "part": r[4], "qty_req": r[5],
-         "qty_done": r[6], "already_routed": r[7], "chk_x": r[8], "rect": (r[9], r[10], r[11], r[12])}
-        for r in rows
-    ]
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT line_id, page, order_num, make, part, qty_req, qty_done, already_routed, chk_x, rect_x0, rect_y0, rect_x1, rect_y1 FROM report_lines WHERE report_name = %s", (report_name,))
+                rows = cur.fetchall()
+        return None if not rows else [
+            {"id": r[0], "page": r[1], "order": r[2], "make": r[3], "part": r[4], "qty_req": r[5],
+             "qty_done": r[6], "already_routed": r[7], "chk_x": r[8], "rect": (r[9], r[10], r[11], r[12])}
+            for r in rows
+        ]
+    except Exception:
+        return None
 
 def log_scan(report_name, part, order_num, qty_scanned, status, destination=""):
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("INSERT INTO scan_logs (timestamp, report_name, part, order_num, qty_scanned, status, destination) VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                        (datetime.now(), report_name, part, order_num, qty_scanned, status, destination))
-        conn.commit()
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO scan_logs (timestamp, report_name, part, order_num, qty_scanned, status, destination) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                            (datetime.now(), report_name, part, order_num, qty_scanned, status, destination))
+            conn.commit()
+    except Exception:
+        pass
 
 # --- TAB 2: RECEIVING ---
 def load_active_receiving():
@@ -110,32 +120,41 @@ def load_active_receiving():
     return [{"Make": r[0], "Shipment#": r[1], "Order#": r[2], "Part#": r[3], "Description": r[4], "Qty": r[5], "Status": r[6], "Time": r[7], "Loc_Queued": r[8]} for r in rows]
 
 def upsert_received_item(make, ship_num, ord_num, part_num, desc, qty, status, time_str, loc_queued):
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT id, qty, loc_queued FROM received_items WHERE archived = FALSE AND part_num = %s AND shipment_num = %s AND order_num = %s", (part_num, ship_num, ord_num))
-            ex = cur.fetchone()
-            if ex:
-                cur.execute("UPDATE received_items SET qty = %s, time_str = %s, loc_queued = %s, description = %s WHERE id = %s",
-                            (ex[1] + qty, time_str, ex[2] or loc_queued, desc, ex[0]))
-            else:
-                cur.execute("INSERT INTO received_items (make, shipment_num, order_num, part_num, description, qty, status, time_str, loc_queued) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                            (make, ship_num, ord_num, part_num, desc, qty, status, time_str, loc_queued))
-        conn.commit()
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id, qty, loc_queued FROM received_items WHERE archived = FALSE AND part_num = %s AND shipment_num = %s AND order_num = %s", (part_num, ship_num, ord_num))
+                ex = cur.fetchone()
+                if ex:
+                    cur.execute("UPDATE received_items SET qty = %s, time_str = %s, loc_queued = %s, description = %s WHERE id = %s",
+                                (ex[1] + qty, time_str, ex[2] or loc_queued, desc, ex[0]))
+                else:
+                    cur.execute("INSERT INTO received_items (make, shipment_num, order_num, part_num, description, qty, status, time_str, loc_queued) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                                (make, ship_num, ord_num, part_num, desc, qty, status, time_str, loc_queued))
+            conn.commit()
+    except Exception:
+        pass
 
 def sync_receiving_edits(records):
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM received_items WHERE archived = FALSE")
-            for r in records:
-                cur.execute("INSERT INTO received_items (make, shipment_num, order_num, part_num, description, qty, status, time_str, loc_queued, archived) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,FALSE)",
-                            (r.get("Make", ""), r.get("Shipment#", ""), r.get("Order#", ""), r.get("Part#", ""), r.get("Description", "UNKNOWN PART"), int(r.get("Qty", 1)), r.get("Status", "RECEIVED"), r.get("Time", ""), bool(r.get("Loc_Queued", False))))
-        conn.commit()
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM received_items WHERE archived = FALSE")
+                for r in records:
+                    cur.execute("INSERT INTO received_items (make, shipment_num, order_num, part_num, description, qty, status, time_str, loc_queued, archived) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,FALSE)",
+                                (r.get("Make", ""), r.get("Shipment#", ""), r.get("Order#", ""), r.get("Part#", ""), r.get("Description", "UNKNOWN PART"), int(r.get("Qty", 1)), r.get("Status", "RECEIVED"), r.get("Time", ""), bool(r.get("Loc_Queued", False))))
+            conn.commit()
+    except Exception:
+        pass
 
 def archive_current_receiving():
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("UPDATE received_items SET archived = TRUE WHERE archived = FALSE")
-        conn.commit()
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE received_items SET archived = TRUE WHERE archived = FALSE")
+            conn.commit()
+    except Exception:
+        pass
 
 # --- TAB 3: DELIVERY TRACKER ---
 def db_load_tracker(cols):
@@ -146,17 +165,19 @@ def db_load_tracker(cols):
     return pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame(columns=cols)
 
 def db_save_tracker(df):
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute("DELETE FROM delivery_orders")
-            # Insert in reverse so ORDER BY id DESC keeps top rows at top
-            for _, r in df.iloc[::-1].iterrows():
-                cur.execute("INSERT INTO delivery_orders (date_str, order_num, make, part_num, qty_req, qty_rcv, delivered_str, notes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-                            (str(r.get("Date", "")), str(r.get("Order#", "")), str(r.get("Make", "")), str(r.get("Part#", "")),
-                             str(r.get("Qty Req", "1")), str(r.get("Qty Rcv", "1")), str(r.get("Delivered", "")), str(r.get("Notes", ""))))
-        conn.commit()
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM delivery_orders")
+                for _, r in df.iloc[::-1].iterrows():
+                    cur.execute("INSERT INTO delivery_orders (date_str, order_num, make, part_num, qty_req, qty_rcv, delivered_str, notes) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+                                (str(r.get("Date", "")), str(r.get("Order#", "")), str(r.get("Make", "")), str(r.get("Part#", "")),
+                                 str(r.get("Qty Req", "1")), str(r.get("Qty Rcv", "1")), str(r.get("Delivered", "")), str(r.get("Notes", ""))))
+            conn.commit()
+    except Exception:
+        pass
 
-# --- TAB 4: LOCATION QUEUE & BINS (Replaces gist_sync) ---
+# --- TAB 4: LOCATION QUEUE & BINS ---
 def db_load_sync_state():
     try:
         with get_conn() as conn:
